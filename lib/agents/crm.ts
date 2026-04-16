@@ -1,86 +1,81 @@
-import { CRMService } from "../services/crm.service";
-import { AgentRequest, AgentResponse, AgentType, BaseAgent } from "./types";
-import { GeminiHelper } from "./gemini-helper";
+import { getGeminiResponse } from "@/lib/gemini";
+import { CRMService } from "@/lib/services/crm.service";
+import { AgentRequest, AgentResponse, BaseAgent } from "./types";
 
 export class CRMAgent implements BaseAgent {
-  type: AgentType = 'CRM';
+  type = 'CRM' as const;
 
   async process(request: AgentRequest): Promise<AgentResponse> {
-    const profile = request.businessProfile;
-    const profileContext = profile ? `
-      Business Context:
-      - Name: ${profile.businessName}
-      - Type: ${profile.businessType}
-      - Location: ${profile.location}
-      - USP: ${profile.usp}
-    ` : "";
+    try {
+      const query = request.query.toLowerCase();
 
-    const prompt = `
-      You are a CRM specialist for Kirana-Kranti AI.
-      ${profileContext}
-      
-      User wants to manage leads/customers.
-      Query: "${request.query}"
-
-      If they want to ADD a lead, extract:
-      - name (naam)
-      - phone (no)
-      - city (shaher)
-      - interest (kis cheez mein hai)
-
-      Available Statuses: NEW, IN_TALK, WON, LOST. Default is NEW.
-
-      Respond in JSON:
-      {
-        "action": "add_lead" | "list_leads" | "unknown",
-        "data": {
-          "name": string,
-          "phone": string,
-          "city": string,
-          "interest": string,
-          "status": string
-        },
-        "reply": "A friendly Hinglish response confirming the action"
+      // Intent detection
+      let intent = "general_crm";
+      if (query.includes("naya") || query.includes("add") || query.includes("lead")) {
+        intent = "add_lead";
+      } else if (query.includes("list") || query.includes("dekho") || query.includes("show")) {
+        intent = "list_leads";
+      } else if (query.includes("follow") || query.includes("call")) {
+        intent = "follow_up";
+      } else if (query.includes("status") || query.includes("progress")) {
+        intent = "check_status";
       }
-    `;
 
-    const aiResponse = await GeminiHelper.query(prompt, "You are a CRM specialist for Kirana-Kranti AI.");
-    
-    if (aiResponse) {
-      const parsed = GeminiHelper.parseJson(aiResponse);
-      if (parsed && parsed.action === 'add_lead') {
-        const newLead = await CRMService.createLead({
-          name: parsed.data.name || "Unknown",
-          phone: parsed.data.phone || "0000000000",
-          city: parsed.data.city || "Unknown",
-          interest: parsed.data.interest || "General",
-          status: (parsed.data.status as any) || 'NEW'
-        });
-        return {
-          agent: this.type,
-          intent: "add_lead",
-          content: parsed.reply,
-          data: newLead
-        };
+      // Process based on intent
+      let content = "";
+      let data = {};
+
+      switch (intent) {
+        case "add_lead":
+          content = "Naya lead add karne ke liye, bataiye: Naam, Phone number, City, aur kyaa interest hai?";
+          break;
+
+        case "list_leads":
+          const leads = await CRMService.listLeads();
+          const statsForList = await CRMService.getDashboardStats();
+          content = `Aapke paas ${statsForList.totalLeads} total leads hain. ${statsForList.wonLeads} safal hain aur ${statsForList.pendingLeads} pending hain. Detailed list dekhne ke liye CRM dashboard par jaaye.`;
+          data = statsForList;
+          break;
+
+        case "follow_up":
+          const allLeads = await CRMService.listLeads("IN_TALK");
+          const suggestions = allLeads.length > 0 
+            ? await CRMService.getFollowUpSuggestions(allLeads[0])
+            : ["Sabko call karein", "WhatsApp karein", "Special offer batayen"];
+          content = `Follow-up tips:\n${suggestions.map((s, i) => `${i + 1}. ${s}`).join("\n")}`;
+          data = { suggestions };
+          break;
+
+        case "check_status":
+          const status = await CRMService.getDashboardStats();
+          content = `Current CRM Status:\n- Kul Grahak: ${status.totalLeads}\n- Safal Deals: ${status.wonLeads}\n- Pending: ${status.pendingLeads}\n\nAcha chal raha hai! Ek aur push do! 💪`;
+          data = status;
+          break;
+
+        default:
+          content = `CRM ke bare me puchh rahe ho? Main customers aur leads ko manage karta hoon. Kya karna hai?\n- Lead add karo\n- Leads dekhao\n- Follow-up suggestions\n- Status check`;
       }
-      if (parsed && parsed.action === 'list_leads') {
-        const stats = await CRMService.getDashboardStats();
-        return {
-          agent: this.type,
-          intent: "list_leads",
-          content: parsed.reply || `Aapke paas abhi ${stats.totalLeads} leads hain.`,
-          data: stats
-        };
-      }
+
+      return {
+        agent: 'CRM',
+        intent,
+        content,
+        data,
+        suggestedActions: [
+          "Add new lead",
+          "View all leads",
+          "Schedule follow-up",
+          "Check lead status",
+        ],
+      };
+    } catch (error) {
+      console.error("CRM Agent Error:", error);
+      return {
+        agent: 'CRM',
+        intent: 'error',
+        content: "CRM mein problem aa gai. Ek baar baad mein try karein.",
+        data: { error: String(error) },
+      };
     }
-
-    // Fallback if AI fails or no API key
-    const stats = await CRMService.getDashboardStats();
-    return {
-      agent: this.type,
-      intent: "manage_leads",
-      content: `Ji, aapke paas abhi total ${stats.totalLeads} leads hain. Kya main koi naya lead add karun?`,
-      data: stats
-    };
   }
 }

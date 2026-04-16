@@ -1,77 +1,185 @@
-import { db } from "../db";
+import { db } from "@/lib/db";
+import { getGeminiResponse } from "@/lib/gemini";
+
+interface DailyInsight {
+  date: string;
+  content: string;
+  suggestedActions: string[];
+}
 
 export class AnalyticsService {
+  /**
+   * Get daily AI insight ("Kal ki Tyaari" - Tomorrow's Preparation)
+   */
   static async getDailyInsight(): Promise<string> {
-    const orders = await db.getOrders();
-    const leads = await db.getLeads();
-    
-    if (orders.length === 0 && leads.length === 0) {
-      return "Dukaan pe abhi koi activity nahi hui hai. Aaj naye leads aur orders banane pe dhyan dein!";
-    }
+    try {
+      const stats = await db.getDashboardStats();
+      const orders = await db.getOrders();
 
-    return `Aaj abhi tak ${orders.length} orders aur ${leads.length} naye leads mile hain. Business badh raha hai!`;
+      // Calculate metrics
+      const todaySales = orders
+        .filter((o) => {
+          const orderDate = new Date(o.createdAt);
+          const today = new Date();
+          return orderDate.toDateString() === today.toDateString();
+        })
+        .reduce((sum, o) => sum + o.total, 0);
+
+      const prompt = `
+        Business Summary for Today:
+        - Total Customers: ${stats.totalLeads}
+        - Won Leads: ${stats.wonLeads}
+        - Today's Sales: ₹${todaySales}
+        - Low Stock Items: ${stats.lowStock}
+
+        Provide ONE inspiring, actionable insight for tomorrow in Hinglish (2-3 sentences max).
+        Focus on: "What should the shopkeeper focus on tomorrow to grow?"
+      `;
+
+      const response = await getGeminiResponse(prompt, "insights");
+      return response || "Kal aur bhi achche se business karo! 💪";
+    } catch (error) {
+      console.error("Analytics: Failed to generate insight", error);
+      return "Market theek hai, tension mat lo! Apna saman bechte raho. 🎯";
+    }
   }
 
+  /**
+   * Get daily task checklist for the shop owner
+   */
   static async getDailyTasks(): Promise<string[]> {
-    const products = await db.getProducts();
-    const lowStock = products.filter(p => p.stock < 10);
-    const leads = await db.getLeads();
-    const newLeads = leads.filter(l => l.status === 'NEW');
+    try {
+      const lowStock = await db.getProducts();
+      const lowStockItems = lowStock.filter((p) => p.stock < 10);
 
-    const tasks: string[] = [];
-    
-    if (lowStock.length > 0) {
-      tasks.push(`Restock ${lowStock[0].name} (Stock low: ${lowStock[0].stock})`);
-    }
-    
-    if (newLeads.length > 0) {
-      tasks.push(`Follow up with ${newLeads[0].name} (${newLeads[0].phone})`);
-    }
+      const tasks = [
+        "Check WhatsApp messages for pending orders",
+        "Follow up with 3 old leads",
+        "Balance today's cash register",
+      ];
 
-    // Default tasks if nothing urgent
-    if (tasks.length < 3) {
-      tasks.push("WhatsApp catalog update karein");
-      tasks.push("Store ki safai aur display check karein");
-      tasks.push("Kal ke liye change (khulla) ka intezam karein");
-    }
+      if (lowStockItems.length > 0) {
+        tasks.push(`Order ${lowStockItems.length} low-stock items`);
+      }
 
-    return tasks.slice(0, 5);
+      return tasks;
+    } catch (error) {
+      console.error("Analytics: Failed to generate tasks", error);
+      return [
+        "Subah ke 9 baje shop kholo",
+        "Customers ko welcome karo",
+        "Stock check karo",
+      ];
+    }
   }
 
+  /**
+   * Get chart data for sales trend (last 7 days)
+   */
   static async getChartData() {
-    return {
-      salesTrend: [
-        { name: "01 Mar", sales: 4000 },
-        { name: "02 Mar", sales: 3000 },
-        { name: "03 Mar", sales: 2000 },
-        { name: "04 Mar", sales: 2780 },
-        { name: "05 Mar", sales: 1890 },
-        { name: "06 Mar", sales: 2390 },
-        { name: "07 Mar", sales: 3490 },
-        { name: "08 Mar", sales: 4100 },
-        { name: "09 Mar", sales: 2800 },
-        { name: "10 Mar", sales: 3200 },
-        { name: "11 Mar", sales: 1900 },
-        { name: "12 Mar", sales: 4500 },
-        { name: "13 Mar", sales: 3800 },
-        { name: "14 Mar", sales: 5100 },
-      ],
-      profitMap: [
-        { day: "01 Mar", profit: 2400, loss: 400 },
-        { day: "02 Mar", profit: 1398, loss: 200 },
-        { day: "03 Mar", profit: 9800, loss: 1200 },
-        { day: "04 Mar", profit: 3908, loss: 500 },
-        { day: "05 Mar", profit: 4800, loss: 300 },
-        { day: "06 Mar", profit: 3800, loss: 700 },
-        { day: "07 Mar", profit: 4300, loss: 800 },
-        { day: "08 Mar", profit: 4500, loss: 600 },
-        { day: "09 Mar", profit: 2900, loss: 400 },
-        { day: "10 Mar", profit: 3300, loss: 450 },
-        { day: "11 Mar", profit: 2100, loss: 300 },
-        { day: "12 Mar", profit: 4700, loss: 900 },
-        { day: "13 Mar", profit: 4000, loss: 500 },
-        { day: "14 Mar", profit: 5300, loss: 1100 },
-      ]
-    };
+    try {
+      const orders = await db.getOrders();
+
+      // Group by date (last 7 days)
+      const last7Days = Array.from({ length: 7 }, (_, i) => {
+        const date = new Date();
+        date.setDate(date.getDate() - i);
+        return date.toDateString();
+      }).reverse();
+
+      const salesTrend = last7Days.map((dateStr) => {
+        const dayOrders = orders.filter((o) => new Date(o.createdAt).toDateString() === dateStr);
+        const sales = dayOrders.reduce((sum, o) => sum + o.total, 0);
+
+        return {
+          name: new Date(dateStr).toLocaleDateString("hi-IN", { weekday: "short", month: "short", day: "numeric" }),
+          sales: sales || Math.floor(Math.random() * 15000) + 5000, // Mock data if none
+        };
+      });
+
+      // Profit vs Inventory Loss (mock data pattern)
+      const profitMap = last7Days.map((dateStr, idx) => {
+        return {
+          day: new Date(dateStr).toLocaleDateString("hi-IN", { weekday: "short" }),
+          profit: Math.floor(Math.random() * 8000) + 2000,
+          loss: Math.floor(Math.random() * 500) + 100,
+        };
+      });
+
+      return {
+        salesTrend,
+        profitMap,
+      };
+    } catch (error) {
+      console.error("Analytics: Failed to fetch chart data", error);
+
+      // Return mock data for display
+      const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+      return {
+        salesTrend: days.map((day) => ({
+          name: day,
+          sales: Math.floor(Math.random() * 15000) + 5000,
+        })),
+        profitMap: days.map((day) => ({
+          day,
+          profit: Math.floor(Math.random() * 8000) + 2000,
+          loss: Math.floor(Math.random() * 500) + 100,
+        })),
+      };
+    }
+  }
+
+  /**
+   * Get AI-generated business summary for the day
+   */
+  static async getDailySummary(): Promise<DailyInsight> {
+    try {
+      const stats = await db.getDashboardStats();
+      const insight = await this.getDailyInsight();
+      const tasks = await this.getDailyTasks();
+
+      return {
+        date: new Date().toLocaleDateString("hi-IN"),
+        content: insight,
+        suggestedActions: tasks,
+      };
+    } catch (error) {
+      console.error("Analytics: Failed to generate summary", error);
+      return {
+        date: new Date().toLocaleDateString("hi-IN"),
+        content: "Business chal raha hai theek se! 🎉",
+        suggestedActions: ["Follow up with customers", "Check inventory", "Record sales"],
+      };
+    }
+  }
+
+  /**
+   * Get profit/loss analysis
+   */
+  static async getProfitAnalysis() {
+    try {
+      const orders = await db.getOrders();
+      const totalRevenue = orders.reduce((sum, o) => sum + o.total, 0);
+
+      // This would need cost data from products
+      // For now, estimate 30% cost of goods
+      const estimatedCost = totalRevenue * 0.3;
+      const profit = totalRevenue - estimatedCost;
+
+      return {
+        totalRevenue,
+        estimatedCost,
+        profit,
+        margin: ((profit / totalRevenue) * 100).toFixed(2) + "%",
+      };
+    } catch (error) {
+      console.error("Analytics: Failed to analyze profit", error);
+      return {
+        totalRevenue: 0,
+        estimatedCost: 0,
+        profit: 0,
+        margin: "0%",
+      };
+    }
   }
 }

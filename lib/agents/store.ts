@@ -1,72 +1,86 @@
-import { StoreService } from "../services/store.service";
-import { AgentRequest, AgentResponse, AgentType, BaseAgent } from "./types";
-import { GeminiHelper } from "./gemini-helper";
+import { getGeminiResponse } from "@/lib/gemini";
+import { StoreService } from "@/lib/services/store.service";
+import { AgentRequest, AgentResponse, BaseAgent } from "./types";
 
 export class StoreAgent implements BaseAgent {
-  type: AgentType = 'STORE';
+  type = 'STORE' as const;
 
   async process(request: AgentRequest): Promise<AgentResponse> {
-    const products = await StoreService.listProducts();
-    const productContext = products.map(p => `${p.name} (ID: ${p.id}, Price: ${p.price}, Stock: ${p.stock})`).join(", ");
+    try {
+      const query = request.query.toLowerCase();
 
-    const profile = request.businessProfile;
-    const profileContext = profile ? `
-      Business Context:
-      - Name: ${profile.businessName}
-      - Type: ${profile.businessType}
-      - Location: ${profile.location}
-    ` : "";
-
-    const prompt = `
-      You are a Store & Inventory specialist for Kirana-Kranti AI.
-      ${profileContext}
-      
-      Available Products: ${productContext}
-      Query: "${request.query}"
-
-      Respond in JSON:
-      {
-        "action": "check_stock" | "create_order" | "unknown",
-        "data": {
-          "productId": string,
-          "quantity": number,
-          "productName": string
-        },
-        "reply": "A friendly Hinglish response confirming the action"
+      // Intent detection
+      let intent = "general_store";
+      if (query.includes("stock") || query.includes("maal")) {
+        intent = "check_stock";
+      } else if (query.includes("low") || query.includes("kum") || query.includes("order")) {
+        intent = "low_stock_alert";
+      } else if (query.includes("order") || query.includes("bik")) {
+        intent = "process_order";
+      } else if (query.includes("inventory") || query.includes("count")) {
+        intent = "inventory_overview";
       }
-    `;
 
-    const aiResponse = await GeminiHelper.query(prompt, "You are a Store & Inventory specialist for Kirana-Kranti AI.");
-    
-    if (aiResponse) {
-      const parsed = GeminiHelper.parseJson(aiResponse);
-      if (parsed && parsed.action === 'create_order') {
-        const order = await StoreService.createOrder({
-          productId: parsed.data.productId,
-          quantity: parsed.data.quantity || 1,
-          total: (products.find(p => p.id === parsed.data.productId)?.price || 0) * (parsed.data.quantity || 1)
-        });
-        return {
-          agent: this.type,
-          intent: "create_order",
-          content: parsed.reply,
-          data: order
-        };
+      // Process based on intent
+      let content = "";
+      let data = {};
+
+      switch (intent) {
+        case "check_stock":
+          const products = await StoreService.getProducts();
+          const count = products.length;
+          content = `Aapke paas ${count} different products hain. Low stock wale items dekhne ke liye "Low stock" boliye.`;
+          data = { totalProducts: count };
+          break;
+
+        case "low_stock_alert":
+          const lowStockItems = await StoreService.getLowStockItems();
+          const reorderSuggestions = await StoreService.getReorderingSuggestions();
+          
+          if (lowStockItems.length === 0) {
+            content = "Shukar hai! Koi bhi item low stock mein nahi hai. Stock achcha hai! ✅";
+          } else {
+            content = `⚠️ ${lowStockItems.length} items low stock mein hain:\n\n${lowStockItems
+              .map((item) => `• ${item.name}: ${item.stock} units\n`)
+              .join("")}\n\nKya karna chahiye:\n${reorderSuggestions.map((s, i) => `${i + 1}. ${s}`).join("\n")}`;
+          }
+          data = { lowStockItems, suggestions: reorderSuggestions };
+          break;
+
+        case "inventory_overview":
+          const stats = await StoreService.getInventoryStats();
+          content = `📦 Inventory Status:\n- Total Items: ${stats.totalItems}\n- Low Stock: ${stats.lowStock}\n- Out of Stock: ${stats.outOfStock}\n- Total Value: ₹${stats.totalValue.toLocaleString("en-IN")}\n\nSab theek hai! Focus karo business growth par! 🎯`;
+          data = stats;
+          break;
+
+        case "process_order":
+          content = "Order kaise chahiye? Batao:\n- Kaunsi product?\n- Kitna quantity?\n- Total amount?\n\nSystem mein add kar dunga!";
+          break;
+
+        default:
+          content = `Store inventory manage karne mein madad kar sakta hoon:\n- Stock check karo\n- Low stock items dekhao\n- Reorder suggestions\n- Inventory overview\n\nKya chahiye?`;
       }
-      if (parsed && parsed.action === 'check_stock') {
-        return {
-          agent: this.type,
-          intent: "check_stock",
-          content: parsed.reply,
-          data: products
-        };
-      }
+
+      return {
+        agent: 'STORE',
+        intent,
+        content,
+        data,
+        suggestedActions: [
+          "Check stock levels",
+          "View low stock items",
+          "Reorder suggestions",
+          "Inventory report",
+        ],
+      };
+    } catch (error) {
+      console.error("Store Agent Error:", error);
+      return {
+        agent: 'STORE',
+        intent: 'error',
+        content: "Store mein problem aa gai. Ek baar baad mein try karein.",
+        data: { error: String(error) },
+      };
     }
-
-    return {
-      agent: this.type,
-      intent: "manage_store",
-      content: "Aap stock check kar sakte hain ya naya order bana sakte hain. Mere paas Aloo, Pyaaz aur Doodh ka data hai.",
-    };
   }
 }

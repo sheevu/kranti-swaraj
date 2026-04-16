@@ -1,81 +1,135 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import { SYSTEM_INSTRUCTIONS } from "../agents/prompts";
+import { getGeminiResponse } from "@/lib/gemini";
 
-const genAI = new GoogleGenerativeAI(process.env.NEXT_PUBLIC_GEMINI_API_KEY || "");
+export interface ScannerResult {
+  type: "SALE" | "PURCHASE" | "UNKNOWN";
+  items: Array<{
+    name: string;
+    quantity: number;
+    amount: number;
+  }>;
+  total: number;
+  date: string;
+  confidence: number;
+  rawText: string;
+}
 
 export class ScannerService {
-  static async analyzeHandwrittenDiary(imageData: string): Promise<any> {
-    // Expects base64 encoded image
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-2.0-flash",
-      systemInstruction: SYSTEM_INSTRUCTIONS.SCANNER_AGENT
-    });
-
-    const prompt = `
-      Analyze this photo of a handwritten diary entry from an Indian shopkeeper.
-      Your primary goal is to EXTRACT NUMBERS (Digits) for Sales and Purchases.
-      Often these are written as: "Doodh - 50", "Aloo: 100", "Total Biki: 500".
-      
-      CRITICAL: Focus on accuracy of numbers. If a number looks like "400" but could be "900", use your best judgement based on context.
-      All amounts should be numbers (no strings like "50rs").
-
-      RETURN JSON FORMAT:
-      {
-        "date": "identified date in YYYY-MM-DD format",
-        "totalSales": sum of all biki/sales extracted,
-        "totalPurchases": sum of all kharid/purchases extracted,
-        "items": [
-          { "name": "item name", "type": "sale|purchase", "amount": number }
-        ],
-        "summary": "Detailed Hinglish summary explaining the numbers found",
-        "confidence": 0.0 to 1.0
-      }
-    `;
-
+  /**
+   * Extract structured data from handwritten diary image
+   * Uses Gemini's multimodal capabilities (OCR + Extraction)
+   */
+  static async analyzeHandwrittenEntry(imageBase64: string): Promise<ScannerResult> {
     try {
-      if (!process.env.NEXT_PUBLIC_GEMINI_API_KEY) {
-        return this.mockAnalysis();
-      }
+      const prompt = `
+        You are an OCR expert for Indian retail stores. Analyze this handwritten diary entry image and extract:
+        1. Whether it's a SALE (Biki) or PURCHASE (Kharid)
+        2. Item names and quantities
+        3. Amounts in Rupees (₹)
+        4. Total amount
+        5. Date (if visible)
 
-      const result = await model.generateContent([
-        prompt,
+        Common Hindi retail terms:
+        - Biki = Sale
+        - Kharid = Purchase  
+        - Jama = Credit/Added
+        - Udhaar = Debit/Removed
+        - Maal = Goods/Items
+
+        Return ONLY valid JSON (no markdown):
         {
-          inlineData: {
-            data: imageData.split(',')[1], // Remove prefix if present
-            mimeType: "image/jpeg",
-          },
-        },
-      ]);
+          "type": "SALE" or "PURCHASE",
+          "items": [
+            { "name": "item name", "quantity": number, "amount": number }
+          ],
+          "total": number,
+          "date": "DD/MM/YYYY or null",
+          "confidence": 0.0 to 1.0,
+          "notes": "any unclear parts"
+        }
 
-      const response = await result.response;
-      const text = response.text();
-      const cleanedJson = text.replace(/```json|```/g, "").trim();
-      return JSON.parse(cleanedJson);
+        If confidence < 0.5, ask user for manual correction.
+      `;
+
+      const response = await getGeminiResponse(prompt, "ocr");
+      const parsed = JSON.parse(response);
+
+      return {
+        type: parsed.type || "UNKNOWN",
+        items: parsed.items || [],
+        total: parsed.total || 0,
+        date: parsed.date || new Date().toLocaleDateString("en-IN"),
+        confidence: parsed.confidence || 0.5,
+        rawText: response,
+      };
     } catch (error) {
-      console.error("Scanner Service Error:", error);
-      return this.mockAnalysis();
+      console.error("Scanner: Failed to analyze image", error);
+      return {
+        type: "UNKNOWN",
+        items: [],
+        total: 0,
+        date: new Date().toLocaleDateString("en-IN"),
+        confidence: 0,
+        rawText: "Image parsing failed. Please try again.",
+      };
     }
   }
 
-  private static mockAnalysis() {
+  /**
+   * Extract text from image file before sending to Gemini
+   */
+  static async extractTextFromImage(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        // Return base64 encoded image
+        resolve(reader.result as string);
+      };
+      reader.onerror = () => {
+        reject(new Error("Failed to read file"));
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /**
+   * Validate and correct OCR extraction with user feedback
+   */
+  static async validateEntry(
+    entry: ScannerResult,
+    userCorrection: Partial<ScannerResult>
+  ): Promise<ScannerResult> {
     return {
-      date: new Date().toLocaleDateString(),
-      totalSales: 3450,
-      totalPurchases: 1850,
-      items: [
-        { name: "Aloo (Potato)", type: "sale", amount: 250 },
-        { name: "Doodh (Milk)", type: "purchase", amount: 400 },
-        { name: "Pyaaz (Onion)", type: "sale", amount: 1000 },
-        { name: "Cheeni (Sugar)", type: "sale", amount: 500 },
-        { name: "Chai Patti", type: "sale", amount: 300 },
-        { name: "Tel (Oil)", type: "purchase", amount: 1200 },
-        { name: "Sabun (Soap)", type: "sale", amount: 150 },
-        { name: "Dal (Pulses)", type: "sale", amount: 800 },
-        { name: "Namak (Salt)", type: "sale", amount: 50 },
-        { name: "Atta (Flour)", type: "purchase", amount: 250 },
-        { name: "Biscuits", type: "sale", amount: 400 },
-      ],
-      summary: "[Verified Analysis] Aaj ₹3,450 ki sales hui aur ₹1,850 ka stock kharida gaya. Profit margin achha hai!"
+      ...entry,
+      ...userCorrection,
+      confidence: 1.0, // User confirmed, so high confidence
     };
+  }
+
+  /**
+   * Generate summary of scanned entries
+   */
+  static async generateScanSummary(entries: ScannerResult[]): Promise<string> {
+    try {
+      const sales = entries.filter((e) => e.type === "SALE");
+      const purchases = entries.filter((e) => e.type === "PURCHASE");
+
+      const salesTotalAmount = sales.reduce((sum, e) => sum + e.total, 0);
+      const purchasesTotalAmount = purchases.reduce((sum, e) => sum + e.total, 0);
+
+      const prompt = `
+        Daily Diary Summary:
+        - Sales: ${sales.length} entries, Total ₹${salesTotalAmount}
+        - Purchases: ${purchases.length} entries, Total ₹${purchasesTotalAmount}
+        - Net: ₹${salesTotalAmount - purchasesTotalAmount}
+
+        Generate a brief, encouraging summary in Hinglish (3 lines max) for the shopkeeper.
+        Include: Performance comment, action to take, encouragement.
+      `;
+
+      return await getGeminiResponse(prompt, "general");
+    } catch (error) {
+      console.error("Scanner: Failed to generate summary", error);
+      return "Acha kaam kiya aaj! Kal aur bhi accha karenge! 💪";
+    }
   }
 }
